@@ -60,12 +60,16 @@ export class StoreError extends Error {
 // Each version gets a unique object key so concurrent publishes can never overwrite each other's content.
 const newObjectKey = (id: string) => `a/${id}/${randomId(16)}`
 
-/** Deletes an uploaded object if the D1 write that would reference it fails, so R2 never accumulates orphans. */
+/** A constraint rejection rolls back the batch. A lost acknowledgement can follow a commit. */
+function publicationConstraint(error: unknown): string | undefined {
+    if (!(error instanceof Error)) return undefined
+    return /^D1_ERROR: (.+): SQLITE_CONSTRAINT(?: \(extended: SQLITE_CONSTRAINT_[A-Z_]+\))?$/.exec(error.message)?.[1]
+}
 async function withCleanup<T>(env: AppEnv, key: string, write: () => Promise<T>): Promise<T> {
     try {
         return await write()
     } catch (error) {
-        await env.BUCKET.delete(key).catch(() => {})
+        if (publicationConstraint(error)) await env.BUCKET.delete(key).catch(() => {})
         throw error
     }
 }
@@ -338,11 +342,12 @@ export async function publish(env: AppEnv, user: User, input: PublishInput): Pro
                 ...(folder !== undefined ? [moveStatement(env, email, artifact.id, folder)] : []),
             ])
         } catch (error) {
-            if (String(error).includes('UNIQUE constraint failed: versions.artifact_id, versions.version')) {
+            const constraint = publicationConstraint(error)
+            if (constraint === 'UNIQUE constraint failed: versions.artifact_id, versions.version') {
                 await env.BUCKET.delete(key)
                 continue
             }
-            await env.BUCKET.delete(key).catch(() => {})
+            if (constraint) await env.BUCKET.delete(key).catch(() => {})
             throw error
         }
         // The batch is committed. A failed readback must not delete its content.
