@@ -1172,4 +1172,43 @@ assert.equal((await call('list_artifacts', { folder: '' })).artifacts.filter((a)
 for (const f of [f1, f2, f3]) await call('delete_artifact', { artifact_id: f.id })
 step('folders: web move, merge, rename and remove; names are escaped; removing deletes no artifact')
 
+// Updating an existing artifact commits the new version and sharing together.
+const atomic = await call('publish_artifact', { title: 'Atomic publication', format: 'markdown', content: '# Before', visibility: 'private', invited_emails: ['before@example.com'] })
+const atomicUpdate = { artifact_id: atomic.id, format: 'markdown', content: '# After', visibility: 'invited', invited_emails: ['after@example.com'] }
+d1(`CREATE TRIGGER smoke_reject_invite BEFORE INSERT ON artifact_invites
+    WHEN NEW.artifact_id = '${atomic.id}' BEGIN SELECT RAISE(ABORT, 'fixture invite write failed'); END`)
+try {
+    await callError('publish_artifact', atomicUpdate)
+} finally {
+    d1('DROP TRIGGER smoke_reject_invite')
+}
+const rolledBack = await call('get_artifact', { artifact_id: atomic.id, include_content: true })
+assert.deepEqual(
+    [rolledBack.latest_version, rolledBack.visibility, rolledBack.invited_emails, rolledBack.versions.length, rolledBack.content],
+    [1, 'private', undefined, 1, '# Before'],
+    'a failed invite write must roll back the entire publication',
+)
+const restoredSharing = await call('set_visibility', { artifact_id: atomic.id, visibility: 'invited' })
+assert.deepEqual(restoredSharing.invited_emails, ['before@example.com'])
+await call('set_visibility', { artifact_id: atomic.id, visibility: 'private' })
+const committed = await call('publish_artifact', atomicUpdate)
+assert.deepEqual([committed.latest_version, committed.visibility, committed.invited_emails], [2, 'invited', ['after@example.com']])
+const oldContent = await call('get_artifact', { artifact_id: atomic.id, version: 1, include_content: true })
+const newContent = await call('get_artifact', { artifact_id: atomic.id, include_content: true })
+assert.equal(oldContent.content, '# Before')
+assert.equal(newContent.content, '# After')
+step('publication: invite failure rolls back the version and visibility, retry commits all three')
+
+const matchingEdits = ['first', 'second'].map((value) =>
+    mcp('tools/call', { name: 'publish_artifact', arguments: { artifact_id: atomic.id, edits: [{ old_text: '# After', new_text: value }] } })
+)
+const editResults = await Promise.all(matchingEdits)
+assert.equal(editResults.filter((result) => !result.isError).length, 1)
+const edited = await call('get_artifact', { artifact_id: atomic.id, include_content: true })
+assert.equal(edited.latest_version, 3)
+assert.ok(['first', 'second'].includes(edited.content))
+assert.deepEqual([edited.visibility, edited.invited_emails], ['invited', ['after@example.com']])
+await call('delete_artifact', { artifact_id: atomic.id })
+step('publication: concurrent edits only apply once and preserve sharing')
+
 console.log('\nAll smoke checks passed.')

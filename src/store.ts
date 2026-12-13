@@ -323,7 +323,9 @@ export async function publish(env: AppEnv, user: User, input: PublishInput): Pro
             httpMetadata: { contentType: contentTypeFor(input.format) },
         })
         try {
-            const [, update] = await env.DB.batch([
+            // The version PK rejects a stale publish before the rest of the batch runs.
+            // A deleted artifact also prevents the first insert via its foreign key.
+            await env.DB.batch([
                 env.DB.prepare(
                     'INSERT INTO versions (artifact_id, version, format, size, sha256, object_key, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
                 ).bind(artifact.id, next, input.format, bytes.byteLength, sha256, key, input.note ?? null, now),
@@ -332,26 +334,22 @@ export async function publish(env: AppEnv, user: User, input: PublishInput): Pro
                        title = COALESCE(?, title), description = COALESCE(?, description), visibility = COALESCE(?, visibility)
                      WHERE id = ? AND latest_version = ?`
                 ).bind(next, now, title || null, input.description ?? null, input.visibility ?? null, artifact.id, artifact.latest_version),
+                ...(invites ? replaceInvitesStatements(env, artifact.id, invites) : []),
+                ...(folder !== undefined ? [moveStatement(env, email, artifact.id, folder)] : []),
             ])
-            if (update?.meta.changes === 1) {
-                const after = [
-                    ...(invites ? replaceInvitesStatements(env, artifact.id, invites) : []),
-                    ...(folder !== undefined ? [moveStatement(env, email, artifact.id, folder)] : []),
-                ]
-                if (after.length) await env.DB.batch(after)
-                return {
-                    artifact: (await getArtifact(env, artifact.id))!,
-                    version: (await getVersion(env, artifact.id, next))!,
-                }
-            }
         } catch (error) {
-            if (!String(error).includes('UNIQUE') && !String(error).includes('PRIMARY KEY')) {
-                await env.BUCKET.delete(key).catch(() => {})
-                throw error
+            if (String(error).includes('UNIQUE constraint failed: versions.artifact_id, versions.version')) {
+                await env.BUCKET.delete(key)
+                continue
             }
+            await env.BUCKET.delete(key).catch(() => {})
+            throw error
         }
-        // Lost the race: this attempt's object was never referenced, so remove it.
-        await env.BUCKET.delete(key)
+        // The batch is committed. A failed readback must not delete its content.
+        return {
+            artifact: (await getArtifact(env, artifact.id))!,
+            version: (await getVersion(env, artifact.id, next))!,
+        }
     }
     throw new StoreError('conflict', 'The artifact was updated concurrently; please retry')
 }
